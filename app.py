@@ -1,4 +1,4 @@
-from flask import Flask, render_template, request, redirect, url_for, flash, send_file, jsonify
+from flask import Flask, render_template, request, redirect, url_for, flash, send_file, jsonify, abort
 from pathlib import Path
 from datetime import datetime, timezone
 from urllib.parse import urlparse, quote_plus
@@ -11,6 +11,17 @@ HISTORY=ROOT/'storage'/'history.json'; MAX_TEXT=15000
 HEADERS={'User-Agent':'Mozilla/5.0 (compatible; TruthLensAI/1.0; educational project)'}
 TRUSTED_HINTS=('reuters.com','apnews.com','bbc.com','bbc.co.uk','thehindu.com','indianexpress.com','pib.gov.in','who.int','un.org',' nasa.gov','gov.in','eci.gov.in','factcheck.org','snopes.com','afp.com')
 STOP=set('the a an and or but of in on to for from with by is are was were be been being this that these those it its as at into after before over under about says said according their his her they them he she we our you your has have had will would could should may might can not no'.split())
+VALID_STATUSES=('SUPPORTED','POSSIBLE MATCH','UNVERIFIED')
+EXPORT_COLUMNS=[
+    ('timestamp','Timestamp'),
+    ('title','Headline'),
+    ('mode','Input type'),
+    ('source_url','Source URL'),
+    ('status','Evidence status'),
+    ('reason','Explanation'),
+    ('word_count','Word count'),
+]
+DISCLAIMER='Search results are leads for human review, not proof. Publisher indicators are heuristic. Read the linked sources and verify each factual claim independently.'
 
 def clean(s): return re.sub(r'\s+',' ',BeautifulSoup(s or '', 'html.parser').get_text(' ',strip=True)).strip()[:MAX_TEXT]
 def terms(s): return {w for w in re.findall(r'[a-zA-Z][a-zA-Z0-9]{2,}',(s or '').lower()) if w not in STOP}
@@ -87,8 +98,147 @@ def analyze(title,text,mode,source_url=''):
     if len(text)<30: raise ValueError('Please enter a headline and a meaningful article paragraph (at least 30 characters).')
     ev=verify(title,text)
     result={'id':datetime.now().strftime('%Y%m%d%H%M%S%f'),'timestamp':datetime.now(timezone.utc).astimezone().isoformat(timespec='seconds'),'title':title or 'Untitled news claim','text':text[:MAX_TEXT],'mode':mode,'source_url':source_url,'status':ev['status'],'reason':ev['reason'],'evidence':ev['evidence'],'checked':ev['checked'],'word_count':len(text.split())}
-    save({k:result[k] for k in ['id','timestamp','title','mode','source_url','status','reason','word_count']})
+    save({k:result[k] for k in ['id','timestamp','title','mode','source_url','status','reason','word_count','evidence','checked']})
     return result
+
+def parse_status_filter(strict=True):
+    raw=request.args.get('status','').strip().upper()
+    if not raw or raw=='ALL': return ''
+    if raw in VALID_STATUSES: return raw
+    if strict: abort(400,description='Invalid status filter.')
+    return ''
+
+def filtered_history(status_filter=''):
+    rows=history()
+    return [r for r in rows if not status_filter or r.get('status')==status_filter]
+
+def spreadsheet_safe(val):
+    if val is None: return ''
+    if isinstance(val,bool): return str(val)
+    if isinstance(val,(int,float)): return val
+    s=str(val)
+    return "'"+s if s.startswith(('=','+','-','@','\t','\r')) else s
+
+def export_filename(prefix,ext,status_filter=''):
+    stamp=datetime.now().strftime('%Y%m%d_%H%M%S')
+    suffix=f"_{status_filter.lower().replace(' ','_')}" if status_filter else ''
+    return f'{prefix}{suffix}_{stamp}.{ext}'
+
+def build_csv_bytes(rows):
+    out=io.StringIO()
+    w=csv.writer(out)
+    w.writerow([label for _,label in EXPORT_COLUMNS])
+    for r in rows:
+        w.writerow([spreadsheet_safe(r.get(key,'')) for key,_ in EXPORT_COLUMNS])
+    return out.getvalue().encode('utf-8-sig')
+
+def build_xlsx_bytes(rows):
+    from openpyxl import Workbook
+    from openpyxl.styles import Font,PatternFill,Alignment
+    wb=Workbook(); ws=wb.active; ws.title='Analysis History'
+    ws.append([label for _,label in EXPORT_COLUMNS])
+    for c in ws[1]:
+        c.font=Font(bold=True,color='FFFFFF'); c.fill=PatternFill('solid',fgColor='172B4D'); c.alignment=Alignment(wrap_text=True,vertical='top')
+    ws.freeze_panes='A2'
+    for r in rows:
+        ws.append([spreadsheet_safe(r.get(key,'')) for key,_ in EXPORT_COLUMNS])
+    for row in ws.iter_rows(min_row=2):
+        for c in row: c.alignment=Alignment(wrap_text=True,vertical='top')
+    for col,width in {'A':28,'B':55,'C':18,'D':55,'E':20,'F':75,'G':12}.items(): ws.column_dimensions[col].width=width
+    mem=io.BytesIO(); wb.save(mem); return mem.getvalue()
+
+def build_history_json_bytes(rows,status_filter=''):
+    payload={'exported_at':datetime.now(timezone.utc).astimezone().isoformat(timespec='seconds'),'status_filter':status_filter or 'ALL','count':len(rows),'disclaimer':DISCLAIMER,'records':rows}
+    return json.dumps(payload,ensure_ascii=False,indent=2).encode('utf-8')
+
+def build_history_markdown(rows,status_filter=''):
+    exported_at=datetime.now(timezone.utc).astimezone().isoformat(timespec='seconds')
+    lines=['# TruthLens AI — Analysis History','',f'- **Exported:** {exported_at}',f'- **Status filter:** {status_filter or "ALL"}',f'- **Records:** {len(rows)}','']
+    if not rows:
+        lines.append('_No matching analysis records found._')
+    for idx,r in enumerate(rows,1):
+        lines.extend([
+            f"## {idx}. {r.get('title') or 'Untitled news claim'}",
+            f"- **Status:** {r.get('status','')}",
+            f"- **Timestamp:** {r.get('timestamp','')}",
+            f"- **Input type:** {r.get('mode','')}",
+            f"- **Word count:** {r.get('word_count','')}",
+        ])
+        if r.get('source_url'): lines.append(f"- **Source URL:** {r.get('source_url')}")
+        lines.extend([f"- **Explanation:** {r.get('reason','')}",''])
+    lines.extend(['---',f'> **Note:** {DISCLAIMER}'])
+    return '\n'.join(lines).encode('utf-8')
+
+def build_history_text(rows,status_filter=''):
+    exported_at=datetime.now(timezone.utc).astimezone().isoformat(timespec='seconds')
+    lines=['TRUTHLENS AI — ANALYSIS HISTORY','='*35,f'Exported: {exported_at}',f'Status filter: {status_filter or "ALL"}',f'Records: {len(rows)}','']
+    if not rows:
+        lines.append('No matching analysis records found.')
+    for idx,r in enumerate(rows,1):
+        lines.extend([
+            f"[{idx}] {r.get('title') or 'Untitled news claim'}",
+            f"    Status     : {r.get('status','')}",
+            f"    Timestamp  : {r.get('timestamp','')}",
+            f"    Input type : {r.get('mode','')}",
+            f"    Word count : {r.get('word_count','')}",
+        ])
+        if r.get('source_url'): lines.append(f"    Source URL : {r.get('source_url')}")
+        lines.extend([f"    Explanation: {r.get('reason','')}",'-'*35])
+    lines.extend(['',f'Note: {DISCLAIMER}'])
+    return '\n'.join(lines).encode('utf-8')
+
+def build_single_json_bytes(record):
+    payload={**record,'exported_at':datetime.now(timezone.utc).astimezone().isoformat(timespec='seconds'),'disclaimer':DISCLAIMER}
+    return json.dumps(payload,ensure_ascii=False,indent=2).encode('utf-8')
+
+def build_single_markdown(record):
+    ev=record.get('evidence') or []
+    lines=[
+        f"# {record.get('title') or 'Untitled news claim'}",'',
+        f"- **Status:** {record.get('status','')}",
+        f"- **Timestamp:** {record.get('timestamp','')}",
+        f"- **Input type:** {record.get('mode','')}",
+        f"- **Word count:** {record.get('word_count','')}",
+    ]
+    if record.get('source_url'): lines.append(f"- **Source URL:** {record.get('source_url')}")
+    lines.extend(['','## Assessment','',record.get('reason',''),'',f'## Retrieved coverage ({len(ev)} results)',''])
+    if not ev:
+        lines.append('_No matching coverage stored for this analysis._')
+    for idx,e in enumerate(ev,1):
+        pct=round((e.get('overlap') or 0)*100)
+        lines.append(f"{idx}. **[{e.get('title','Source')}]({e.get('url','')})**")
+        meta=[e.get('publisher') or 'Unknown publisher',f'{pct}% term overlap']
+        if e.get('published'): meta.append(e.get('published'))
+        if e.get('trusted_hint'): meta.append('Recognised publisher/domain indicator')
+        lines.append(f"   - {' · '.join(meta)}")
+        if e.get('summary'): lines.append(f"   - {e.get('summary')}")
+    lines.extend(['','---',f'> **Note:** {DISCLAIMER}'])
+    return '\n'.join(lines).encode('utf-8')
+
+def build_single_text(record):
+    ev=record.get('evidence') or []
+    lines=[
+        'TRUTHLENS AI — EVIDENCE REPORT','='*32,
+        f"Headline   : {record.get('title') or 'Untitled news claim'}",
+        f"Status     : {record.get('status','')}",
+        f"Timestamp  : {record.get('timestamp','')}",
+        f"Input type : {record.get('mode','')}",
+        f"Word count : {record.get('word_count','')}",
+    ]
+    if record.get('source_url'): lines.append(f"Source URL : {record.get('source_url')}")
+    lines.extend(['','Assessment:',record.get('reason',''),'',f'Retrieved coverage ({len(ev)} results):','-'*32])
+    if not ev:
+        lines.append('No matching coverage stored for this analysis.')
+    for idx,e in enumerate(ev,1):
+        pct=round((e.get('overlap') or 0)*100)
+        lines.append(f"{idx}. {e.get('title','Source')}")
+        lines.append(f"   Publisher : {e.get('publisher') or 'Unknown'} | Overlap: {pct}%{' | Recognised publisher indicator' if e.get('trusted_hint') else ''}")
+        if e.get('published'): lines.append(f"   Published : {e.get('published')}")
+        lines.append(f"   URL       : {e.get('url','')}")
+        if e.get('summary'): lines.append(f"   Summary   : {e.get('summary')}")
+        lines.append('')
+    lines.append(f'Note: {DISCLAIMER}')
+    return '\n'.join(lines).encode('utf-8')
 
 @app.get('/')
 def home(): return render_template('index.html',result=None,history=history()[:8],stats=stats())
@@ -115,19 +265,47 @@ def upload():
 def stats():
     rows=history(); return {'total':len(rows),'supported':sum(x.get('status')=='SUPPORTED' for x in rows),'possible':sum(x.get('status')=='POSSIBLE MATCH' for x in rows),'unverified':sum(x.get('status')=='UNVERIFIED' for x in rows)}
 @app.get('/history')
-def history_page(): return render_template('history.html',history=history(),stats=stats())
-@app.get('/history/export.csv')
-def export_csv():
-    out=io.StringIO(); fields = ['id', 'timestamp', 'title', 'mode', 'source_url', 'status', 'reason', 'word_count']; w=csv.DictWriter(out,fieldnames=fields); w.writeheader(); w.writerows(history()); mem=io.BytesIO(out.getvalue().encode('utf-8-sig')); mem.seek(0); return send_file(mem,mimetype='text/csv',as_attachment=True,download_name='truthlens_history.csv')
-@app.get('/history/export.xlsx')
-def export_xlsx():
-    from openpyxl import Workbook
-    from openpyxl.styles import Font,PatternFill,Alignment
-    wb=Workbook(); ws=wb.active; ws.title='Analysis History'; heads=['Timestamp','Headline','Input type','Source URL','Evidence status','Explanation','Word count']; ws.append(heads)
-    for c in ws[1]: c.font=Font(bold=True,color='FFFFFF'); c.fill=PatternFill('solid',fgColor='172B4D'); c.alignment=Alignment(wrap_text=True)
-    for r in history(): ws.append([r.get('timestamp'),r.get('title'),r.get('mode'),r.get('source_url'),r.get('status'),r.get('reason'),r.get('word_count')])
-    for col,width in {'A':28,'B':55,'C':18,'D':55,'E':20,'F':75,'G':12}.items(): ws.column_dimensions[col].width=width
-    mem=io.BytesIO(); wb.save(mem); mem.seek(0); return send_file(mem,mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',as_attachment=True,download_name='truthlens_history.xlsx')
+def history_page():
+    status_filter=parse_status_filter(strict=False)
+    return render_template('history.html',history=filtered_history(status_filter),stats=stats(),selected_status=status_filter)
+
+@app.get('/history/export')
+def export_history_query():
+    fmt=request.args.get('format','csv').strip().lower()
+    return export_history(fmt)
+
+@app.get('/history/export.<fmt>')
+def export_history(fmt):
+    fmt=fmt.lower()
+    status_filter=parse_status_filter(strict=True)
+    rows=filtered_history(status_filter)
+    builders={
+        'csv':('text/csv; charset=utf-8',lambda: build_csv_bytes(rows)),
+        'xlsx':('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',lambda: build_xlsx_bytes(rows)),
+        'json':('application/json; charset=utf-8',lambda: build_history_json_bytes(rows,status_filter)),
+        'md':('text/markdown; charset=utf-8',lambda: build_history_markdown(rows,status_filter)),
+        'txt':('text/plain; charset=utf-8',lambda: build_history_text(rows,status_filter)),
+    }
+    if fmt not in builders: abort(404,description='Unsupported export format.')
+    mimetype,make_bytes=builders[fmt]
+    mem=io.BytesIO(make_bytes()); mem.seek(0)
+    return send_file(mem,mimetype=mimetype,as_attachment=True,download_name=export_filename('truthlens_history',fmt,status_filter))
+
+@app.get('/analysis/<record_id>/export.<fmt>')
+def export_single_analysis(record_id,fmt):
+    fmt=fmt.lower()
+    record=next((r for r in history() if r.get('id')==record_id),None)
+    if not record: abort(404,description='Analysis record not found.')
+    builders={
+        'json':('application/json; charset=utf-8',build_single_json_bytes),
+        'md':('text/markdown; charset=utf-8',build_single_markdown),
+        'txt':('text/plain; charset=utf-8',build_single_text),
+    }
+    if fmt not in builders: abort(404,description='Unsupported export format.')
+    mimetype,make_bytes=builders[fmt]
+    mem=io.BytesIO(make_bytes(record)); mem.seek(0)
+    return send_file(mem,mimetype=mimetype,as_attachment=True,download_name=export_filename(f'truthlens_report_{record_id}',fmt))
+
 @app.get('/api/health')
 def health(): return jsonify({'status':'ok','evidence_provider':'Google News RSS','history_records':len(history()),'limitations':'Search-result corroboration is not definitive fact-checking.'})
 @app.get('/about')
