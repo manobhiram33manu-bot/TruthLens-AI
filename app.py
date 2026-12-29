@@ -255,13 +255,57 @@ def analyze_url():
         title,text=fetch_article(url); result=analyze(title,text,'Article URL',url)
     except Exception as e: flash(str(e),'error'); return redirect(url_for('home'))
     return render_template('index.html',result=result,history=history()[:8],stats=stats())
+
 @app.post('/upload')
 def upload():
-    f=request.files.get('file')
-    if not f or not f.filename.lower().endswith('.txt'): flash('Please upload a .txt file.','error'); return redirect(url_for('home'))
-    try: text=f.read(100000).decode('utf-8-sig'); result=analyze(f.filename,text,'TXT upload')
-    except Exception as e: flash(str(e),'error'); return redirect(url_for('home'))
-    return render_template('index.html',result=result,history=history()[:8],stats=stats())
+    f = request.files.get('file')
+
+    if not f or not f.filename:
+        flash('Please select a TXT file.', 'error')
+        return redirect(url_for('home'))
+
+    if not f.filename.lower().endswith('.txt'):
+        flash('Only .txt files are supported.', 'error')
+        return redirect(url_for('home'))
+
+    try:
+        file_data = f.read(100001)
+
+        if len(file_data) > 100000:
+            raise ValueError('File is too large. Please upload a TXT file smaller than 100 KB.')
+
+        text = file_data.decode('utf-8-sig')
+
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+
+        if not lines:
+            raise ValueError('The uploaded TXT file is empty.')
+
+        title = lines[0]
+        if title.lower().startswith('headline:'):
+            title = title.split(':', 1)[1].strip()
+
+        article_text = ' '.join(lines[1:])
+
+        if len(article_text) < 30:
+            raise ValueError('Please include a headline followed by a meaningful article paragraph.')
+
+        result = analyze(title, article_text, 'TXT upload')
+
+    except UnicodeDecodeError:
+        flash('Invalid text encoding. Please save your file using UTF-8 encoding.', 'error')
+        return redirect(url_for('home'))
+    except Exception as e:
+        flash(str(e), 'error')
+        return redirect(url_for('home'))
+
+    return render_template(
+        'index.html',
+        result=result,
+        history=history()[:8],
+        stats=stats()
+    )
+
 def stats():
     rows=history(); return {'total':len(rows),'supported':sum(x.get('status')=='SUPPORTED' for x in rows),'possible':sum(x.get('status')=='POSSIBLE MATCH' for x in rows),'unverified':sum(x.get('status')=='UNVERIFIED' for x in rows)}
 @app.get('/history')
