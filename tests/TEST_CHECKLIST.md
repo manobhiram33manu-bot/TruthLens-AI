@@ -1,0 +1,12 @@
+# Manual acceptance test checklist
+- [ ] Home page loads at http://127.0.0.1:5000
+- [ ] Submit pasted text; result panel appears
+- [ ] URL input rejects invalid schemes and localhost/private addresses
+- [ ] Accessible HTML URL extracts headline and text
+- [ ] TXT upload accepts `.txt` and rejects other formats
+- [ ] Search results show clickable sources where available
+- [ ] Network failure displays UNVERIFIED with explanation
+- [ ] History page lists saved analyses
+- [ ] CSV and Excel downloads open correctly
+- [ ] `/api/health` returns JSON status
+- [ ] Mobile layout remains usable
